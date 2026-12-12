@@ -1,0 +1,366 @@
+package com.example.tvchannels
+
+import android.app.Application
+import android.content.Context
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/** مصادر جاهزة: قوائم عامة ومجانية من مشروع iptv-org (بثوث متاحة للعموم). */
+data class Source(val title: String, val url: String)
+
+private const val BASE = "https://iptv-org.github.io/iptv"
+
+val PRESET_SOURCES = listOf(
+    Source("كل دول العالم", "$BASE/index.m3u"),
+    Source("قنوات عربية", "$BASE/languages/ara.m3u")
+)
+
+private const val DEFAULT_UA =
+    "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+private const val STALE_MS = 15 * 60 * 1000L
+
+private val ARAB_COUNTRIES = setOf(
+    "SA", "EG", "AE", "JO", "LB", "IQ", "SY", "PS", "KW", "QA", "BH", "OM",
+    "YE", "MA", "DZ", "TN", "LY", "SD", "MR", "SO", "DJ", "KM"
+)
+
+/** عنصر في عمود الدول أو التصنيفات. */
+data class Entry(
+    val key: String,
+    val title: String,
+    val total: Int,
+    val ok: Int,
+    val checked: Int,
+    val flag: String? = null
+)
+
+fun flagOf(code: String): String =
+    if (code.length == 2 && code.all { it in 'A'..'Z' })
+        String(Character.toChars(0x1F1E6 + (code[0] - 'A'))) +
+            String(Character.toChars(0x1F1E6 + (code[1] - 'A')))
+    else "🌐"
+
+private val countryNames = HashMap<String, String>()
+
+fun countryName(code: String): String = countryNames.getOrPut(code) {
+    if (code.isBlank()) "غير محددة / دولية"
+    else {
+        val n = Locale("", code).getDisplayCountry(Locale("ar"))
+        if (n.isBlank() || n == code) code else n
+    }
+}
+
+class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val prefs = app.getSharedPreferences("tv_prefs", Context.MODE_PRIVATE)
+    private val cacheDir = app.cacheDir
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /** عميل سريع لفحص القنوات: مهلات قصيرة. */
+    private val checkClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    var channels by mutableStateOf<List<Channel>>(emptyList()); private set
+    var loading by mutableStateOf(false); private set
+    var error by mutableStateOf<String?>(null); private set
+
+    var sourceUrl by mutableStateOf(prefs.getString("source", PRESET_SOURCES.first().url)!!); private set
+    var query by mutableStateOf("")
+    var favorites by mutableStateOf(prefs.getStringSet("favs", emptySet())!!.toSet()); private set
+    var onlyFavorites by mutableStateOf(false)
+    var onlyWorking by mutableStateOf(true)
+    var playing by mutableStateOf<Channel?>(null)
+
+    /** نوع المحتوى المختار من الأيقونات السريعة (مثل "📰 أخبار")، أو null للكل. */
+    var typeFilter by mutableStateOf<String?>(null); private set
+
+    var selectedCountry by mutableStateOf<String?>(null); private set
+    var selectedCategory by mutableStateOf<String?>(null); private set
+
+    /** نتيجة الفحص لكل رابط: true يعمل، false لا يعمل. غير موجود = لم يُفحص بعد. */
+    val status = mutableStateMapOf<String, Boolean>()
+    private var pending by mutableIntStateOf(0)
+    val checking: Boolean get() = pending > 0
+
+    private val gate = Semaphore(24)
+    private val inFlight = HashSet<String>()
+    private var epoch = 0
+    private var lastLoad = 0L
+
+    init { load() }
+
+    // ---------- التحميل والتحديث ----------
+
+    private fun cacheFile(): File = File(cacheDir, "playlist_${sourceUrl.hashCode()}.m3u")
+
+    fun setSource(url: String) {
+        sourceUrl = url.trim()
+        prefs.edit().putString("source", sourceUrl).apply()
+        channels = emptyList()
+        resetState()
+        load()
+    }
+
+    /** زر التحديث: يعيد التحميل ويعيد فحص القنوات. */
+    fun refreshAll() {
+        resetState()
+        load()
+    }
+
+    /** يُستدعى عند فتح التطبيق: يحدّث القوائم إن مضى وقت على آخر تحديث. */
+    fun refreshIfStale() {
+        if (!loading && System.currentTimeMillis() - lastLoad > STALE_MS) load()
+    }
+
+    private fun resetState() {
+        epoch++
+        status.clear()
+        inFlight.clear()
+        selectedCountry = null
+        selectedCategory = null
+    }
+
+    private fun load() {
+        lastLoad = System.currentTimeMillis()
+        loading = channels.isEmpty()
+        error = null
+        viewModelScope.launch {
+            // 1) عرض النسخة المحفوظة فوراً لتسريع الفتح
+            if (channels.isEmpty()) {
+                val cached = withContext(Dispatchers.IO) {
+                    try {
+                        val f = cacheFile()
+                        if (f.exists()) M3uParser.parse(f.readText()) else null
+                    } catch (e: Exception) { null }
+                }
+                if (!cached.isNullOrEmpty() && channels.isEmpty()) {
+                    channels = cached
+                    loading = false
+                }
+            }
+            // 2) جلب القائمة الحديثة
+            try {
+                val list = withContext(Dispatchers.IO) {
+                    val req = Request.Builder().url(sourceUrl).build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                        val text = resp.body?.string().orEmpty()
+                        val parsed = M3uParser.parse(text)
+                        if (parsed.isNotEmpty()) {
+                            try { cacheFile().writeText(text) } catch (_: Exception) { }
+                        }
+                        parsed
+                    }
+                }
+                if (list.isNotEmpty()) channels = list
+                else if (channels.isEmpty()) error = "لم يتم العثور على قنوات في هذه القائمة"
+            } catch (e: Exception) {
+                if (channels.isEmpty()) {
+                    error = "تعذّر تحميل القنوات، تحقق من الاتصال بالإنترنت أو من الرابط"
+                }
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    // ---------- فحص القنوات (عند الحاجة فقط) ----------
+
+    private fun checkChannels(list: List<Channel>) {
+        val todo = list.filter { it.url !in status && it.url !in inFlight }
+        if (todo.isEmpty()) return
+        val myEpoch = epoch
+        todo.forEach { inFlight.add(it.url) }
+        pending += todo.size
+        viewModelScope.launch {
+            todo.forEach { ch ->
+                launch {
+                    gate.withPermit {
+                        if (myEpoch == epoch) {
+                            status[ch.url] = check(ch)
+                            inFlight.remove(ch.url)
+                        }
+                    }
+                    pending -= 1
+                }
+            }
+        }
+    }
+
+    private suspend fun check(ch: Channel): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val rb = Request.Builder().url(ch.url)
+                .header("User-Agent", ch.userAgent ?: DEFAULT_UA)
+                .header("Range", "bytes=0-2047")
+            ch.referrer?.let { rb.header("Referer", it) }
+            checkClient.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                val head = resp.body?.byteStream()?.use { s ->
+                    val buf = ByteArray(1024)
+                    val n = s.read(buf)
+                    if (n > 0) String(buf, 0, n, Charsets.ISO_8859_1) else ""
+                }.orEmpty()
+                if (head.isEmpty()) return@use false
+                if (ct.contains("text/html")) return@use false
+                head.contains("#EXTM3U") || head.contains("<MPD") ||
+                    ct.contains("video/") || ct.contains("audio/") ||
+                    ct.contains("mp2t") || ct.contains("octet-stream") ||
+                    ct.contains("mpegurl")
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun markDead(url: String) { status[url] = false }
+
+    /** عند البحث أو اختيار نوع: افحص القنوات المطابقة (حتى 200 قناة). */
+    fun checkMatching() {
+        if (query.isBlank()) return
+        checkChannels(allMatching().take(200))
+    }
+
+    // ---------- الشجرة ----------
+
+    private val countryNorm = HashMap<String, String>()
+    private fun countryNormOf(code: String) = countryNorm.getOrPut(code) { normalize(countryName(code)) }
+
+    /** دولة -> تصنيف -> قنوات، بعد تطبيق البحث والمفضلة والنوع (دون شرط العمل). */
+    private val tree: Map<String, Map<String, List<Channel>>> by derivedStateOf {
+        val terms = normalize(query).split(' ').filter { it.isNotBlank() }
+        val type = typeFilter
+        val triples = ArrayList<Triple<String, String, Channel>>()
+        for (ch in channels) {
+            if (onlyFavorites && ch.url !in favorites) continue
+            if (!terms.all { ch.norm.contains(it) || countryNormOf(ch.country).contains(it) }) continue
+            for (cat in ch.categories) {
+                if (type != null && cat != type) continue
+                triples.add(Triple(ch.country, cat, ch))
+            }
+        }
+        triples.groupBy { it.first }.mapValues { (_, byCountry) ->
+            byCountry.groupBy { it.second }.mapValues { (_, l) -> l.map { it.third } }
+        }
+    }
+
+    private fun allMatching(): List<Channel> =
+        tree.values.flatMap { it.values.flatten() }.distinctBy { it.url }
+
+    private fun okCount(list: List<Channel>) = list.count { status[it.url] == true }
+    private fun checkedCount(list: List<Channel>) = list.count { status.containsKey(it.url) }
+
+    private fun categoryOrder(label: String): Int {
+        val i = Categories.typeLabels.indexOf(label)
+        return if (i < 0) 100 else i
+    }
+
+    /** عمود الدول. */
+    val countryEntries: List<Entry> by derivedStateOf {
+        tree.keys
+            .sortedWith(compareBy({ if (it in ARAB_COUNTRIES) 0 else 1 }, { countryName(it) }))
+            .mapNotNull { code ->
+                val all = tree.getValue(code).values.flatten().distinctBy { it.url }
+                val ok = okCount(all)
+                val chk = checkedCount(all)
+                if (onlyWorking && chk == all.size && ok == 0) null
+                else Entry(code, countryName(code), all.size, ok, chk, flagOf(code))
+            }
+    }
+
+    /** عمود التصنيفات للدولة المختارة. */
+    val categoryEntries: List<Entry> by derivedStateOf {
+        val cats = selectedCountry?.let { tree[it] }
+        if (cats == null) emptyList()
+        else cats.keys.sortedWith(compareBy({ categoryOrder(it) }, { it })).mapNotNull { cat ->
+            val cl = cats.getValue(cat)
+            val ok = okCount(cl)
+            val chk = checkedCount(cl)
+            if (onlyWorking && chk == cl.size && ok == 0) null
+            else Entry(cat, cat, cl.size, ok, chk)
+        }
+    }
+
+    /** عمود القنوات: قنوات التصنيف المختار، أو نتائج البحث. */
+    val visibleChannels: List<Channel> by derivedStateOf {
+        val c = selectedCountry
+        val g = selectedCategory
+        val base = when {
+            c != null && g != null -> tree[c]?.get(g).orEmpty()
+            query.isNotBlank() -> allMatching().take(300)
+            else -> emptyList()
+        }
+        if (onlyWorking) base.filter { status[it.url] == true } else base
+    }
+
+    /** اختيار نوع من الأيقونات السريعة (أو null لإلغائه). */
+    fun setType(label: String?) {
+        typeFilter = label
+        selectedCountry = null
+        selectedCategory = null
+    }
+
+    /** الرجوع مستوى واحد: القنوات ثم التصنيفات ثم الدول. */
+    fun backLevel() {
+        if (selectedCategory != null) selectedCategory = null
+        else if (selectedCountry != null) selectedCountry = null
+    }
+
+    fun selectCountry(code: String) {
+        selectedCountry = code
+        val type = typeFilter
+        if (type != null) {
+            // عند اختيار نوع محدد ننتقل مباشرة إلى قنواته
+            selectedCategory = type
+            checkChannels(tree[code]?.get(type).orEmpty())
+        } else {
+            selectedCategory = null
+        }
+    }
+
+    fun selectCategory(cat: String) {
+        selectedCategory = cat
+        checkChannels(selectedCountry?.let { tree[it]?.get(cat) }.orEmpty())
+    }
+
+    // ---------- المفضلة والتنقل ----------
+
+    fun toggleFavorite(ch: Channel) {
+        favorites = if (ch.url in favorites) favorites - ch.url else favorites + ch.url
+        prefs.edit().putStringSet("favs", favorites).apply()
+    }
+
+    /** الانتقال للقناة التالية/السابقة بين القنوات الظاهرة حالياً. */
+    fun step(delta: Int) {
+        val list = visibleChannels
+        val cur = playing ?: return
+        val i = list.indexOfFirst { it.url == cur.url }
+        if (i < 0 || list.isEmpty()) return
+        playing = list[(i + delta + list.size) % list.size]
+    }
+}
