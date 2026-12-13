@@ -1,8 +1,11 @@
 package com.example.tvchannels
 
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent as AndroidKeyEvent
-import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -17,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -35,7 +39,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 
@@ -43,12 +49,25 @@ import androidx.media3.ui.PlayerView
 @Composable
 fun PlayerScreen(
     channel: Channel,
-    onClose: () -> Unit,
+    menuVisible: Boolean,
+    onShowMenu: () -> Unit,
     onStep: (Int) -> Unit,
     onFail: (Channel) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val player = remember { ExoPlayer.Builder(context).build().apply { playWhenReady = true } }
+    // ذاكرة مؤقتة أكبر: تقلل التقطيع في البثوث غير المستقرة
+    val player = remember {
+        ExoPlayer.Builder(context)
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(20_000, 60_000, 3_000, 6_000)
+                    .build()
+            )
+            .build()
+            .apply { playWhenReady = true }
+    }
+    val handler = remember { Handler(Looper.getMainLooper()) }
+    val retries = remember { intArrayOf(0) }
     var buffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
     val focus = remember { FocusRequester() }
@@ -58,17 +77,33 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) errorText = null
+                if (state == Player.STATE_READY) {
+                    errorText = null
+                    retries[0] = 0
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                errorText = "هذه القناة لا تعمل حالياً، جرّب قناة أخرى"
-                buffering = false
-                onFail(currentChannel)
+                if (retries[0] < 3) {
+                    // إعادة اتصال تلقائية قبل الاستسلام
+                    retries[0]++
+                    errorText = null
+                    buffering = true
+                    handler.postDelayed({
+                        player.seekToDefaultPosition()
+                        player.prepare()
+                        player.play()
+                    }, 2_000)
+                } else {
+                    errorText = "هذه القناة لا تعمل حالياً، جرّب قناة أخرى"
+                    buffering = false
+                    onFail(currentChannel)
+                }
             }
         }
         player.addListener(listener)
         onDispose {
+            handler.removeCallbacksAndMessages(null)
             player.removeListener(listener)
             player.release()
         }
@@ -77,6 +112,8 @@ fun PlayerScreen(
     LaunchedEffect(channel.url) {
         errorText = null
         buffering = true
+        retries[0] = 0
+        handler.removeCallbacksAndMessages(null)
         val http = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
@@ -87,45 +124,62 @@ fun PlayerScreen(
             )
         channel.referrer?.let { http.setDefaultRequestProperties(mapOf("Referer" to it)) }
         val source = DefaultMediaSourceFactory(http)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
             .createMediaSource(MediaItem.fromUri(channel.url))
         player.setMediaSource(source)
         player.prepare()
         player.play()
     }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-
-    BackHandler(onBack = onClose)
+    // عند إخفاء القائمة يعود التركيز إلى الفيديو ليلتقط زر OK
+    LaunchedEffect(menuVisible) {
+        if (!menuVisible) {
+            delay(80)
+            runCatching { focus.requestFocus() }
+        }
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .focusRequester(focus)
-            .focusTarget()
-            .onKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
-                when (ev.nativeKeyEvent.keyCode) {
-                    AndroidKeyEvent.KEYCODE_CHANNEL_UP,
-                    AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { onStep(1); true }
-                    AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
-                    AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS -> { onStep(-1); true }
-                    else -> false
-                }
-            }
+            .then(
+                if (!menuVisible) Modifier
+                    .focusRequester(focus)
+                    .focusTarget()
+                    .onKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+                        when (ev.nativeKeyEvent.keyCode) {
+                            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                            AndroidKeyEvent.KEYCODE_ENTER,
+                            AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> { onShowMenu(); true }
+                            AndroidKeyEvent.KEYCODE_CHANNEL_UP,
+                            AndroidKeyEvent.KEYCODE_MEDIA_NEXT,
+                            AndroidKeyEvent.KEYCODE_DPAD_UP -> { onStep(1); true }
+                            AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
+                            AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                            AndroidKeyEvent.KEYCODE_DPAD_DOWN -> { onStep(-1); true }
+                            else -> false
+                        }
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onShowMenu() }
+                else Modifier
+            )
     ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     this.player = player
-                    useController = true
-                    controllerShowTimeoutMs = 3000
+                    useController = false
                     keepScreenOn = true
                 }
             }
         )
 
-        Text(
+        if (!menuVisible) Text(
             text = channel.name,
             color = Color.White,
             style = MaterialTheme.typography.titleMedium,

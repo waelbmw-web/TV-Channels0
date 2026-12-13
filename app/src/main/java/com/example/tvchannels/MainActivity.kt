@@ -34,6 +34,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
@@ -51,6 +53,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,17 +98,31 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF161C28)
                 )
             ) {
-                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                    val current = vm.playing
+                var menuVisible by remember { mutableStateOf(true) }
+                val current = vm.playing
+                val showMenu = menuVisible || current == null
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(if (current == null) MaterialTheme.colorScheme.background else Color.Black)
+                ) {
+                    // القناة تعمل دائماً في الخلفية
                     if (current != null) {
                         PlayerScreen(
                             channel = current,
-                            onClose = { vm.playing = null },
+                            menuVisible = showMenu,
+                            onShowMenu = { menuVisible = true },
                             onStep = { vm.step(it) },
                             onFail = { vm.markDead(it.url) }
                         )
-                    } else {
-                        HomeScreen(vm)
+                    }
+                    // القوائم شفافة فوق الفيديو، تظهر وتختفي بزر OK
+                    if (showMenu) {
+                        HomeScreen(
+                            vm,
+                            onHide = { if (vm.playing != null) menuVisible = false },
+                            onPlay = { vm.playing = it; menuVisible = false }
+                        )
                     }
                 }
             }
@@ -176,7 +193,7 @@ fun SmallSearch(value: String, onChange: (String) -> Unit, modifier: Modifier = 
 }
 
 @Composable
-fun HomeScreen(vm: ChannelsViewModel) {
+fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> Unit) {
     // فحص القنوات المطابقة للبحث بعد توقف الكتابة
     LaunchedEffect(vm.query) {
         delay(600)
@@ -196,7 +213,7 @@ fun HomeScreen(vm: ChannelsViewModel) {
     }
     // بعد اختيار دولة ينتقل التركيز إلى عمود التصنيفات
     LaunchedEffect(vm.selectedCountry) {
-        if (vm.selectedCountry != null) {
+        if (vm.selectedCountry != null && vm.selectedCategory == null) {
             delay(150)
             runCatching { categoryFocus.requestFocus() }
         }
@@ -210,9 +227,16 @@ fun HomeScreen(vm: ChannelsViewModel) {
         }
     }
     // زر الرجوع يغلق آخر عمود مفتوح
-    BackHandler(enabled = vm.selectedCountry != null) { vm.backLevel() }
+    BackHandler(enabled = vm.selectedCountry != null || vm.playing != null) {
+        if (vm.selectedCountry != null) vm.backLevel() else onHide()
+    }
 
-    Column(Modifier.fillMaxSize().padding(8.dp)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(if (vm.playing != null) Color(0x55000000) else Color.Transparent)
+            .padding(8.dp)
+    ) {
         // الصف العلوي: العنوان + بحث صغير + تحديث
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Default.Tv, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
@@ -228,55 +252,34 @@ fun HomeScreen(vm: ChannelsViewModel) {
             }
         }
 
+        // شريط تبويبات علوي بنمط التطبيقات التلفزيونية
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(vertical = 4.dp)
         ) {
+            item { TopTab("⭐ المفضلة", vm.onlyFavorites) { vm.onlyFavorites = !vm.onlyFavorites } }
             item {
-                FilterChip(
-                    selected = vm.onlyFavorites,
-                    onClick = { vm.onlyFavorites = !vm.onlyFavorites },
-                    label = { Text("⭐ المفضلة", fontSize = 12.sp) }
-                )
+                TopTab("العربية فقط", vm.sourceUrl == PRESET_SOURCES[1].url) {
+                    vm.setSource(
+                        if (vm.sourceUrl == PRESET_SOURCES[1].url) PRESET_SOURCES[0].url
+                        else PRESET_SOURCES[1].url
+                    )
+                }
             }
-            item {
-                FilterChip(
-                    selected = vm.sourceUrl == PRESET_SOURCES[1].url,
-                    onClick = {
-                        vm.setSource(
-                            if (vm.sourceUrl == PRESET_SOURCES[1].url) PRESET_SOURCES[0].url
-                            else PRESET_SOURCES[1].url
-                        )
-                    },
-                    label = { Text("العربية فقط", fontSize = 12.sp) }
-                )
-            }
-            item {
-                FilterChip(
-                    selected = vm.onlyWorking,
-                    onClick = { vm.onlyWorking = !vm.onlyWorking },
-                    label = { Text("العاملة فقط", fontSize = 12.sp) }
-                )
-            }
-            item {
-                FilterChip(
-                    selected = vm.typeFilter == null,
-                    onClick = { vm.setType(null) },
-                    label = { Text("🌐 الكل", fontSize = 12.sp) }
-                )
-            }
+            item { TopTab("العاملة فقط", vm.onlyWorking) { vm.onlyWorking = !vm.onlyWorking } }
+            item { TopTab("🌐 الكل", vm.typeFilter == null) { vm.setType(null) } }
             items(Categories.typeLabels) { label ->
-                FilterChip(
-                    selected = vm.typeFilter == label,
-                    onClick = { vm.setType(if (vm.typeFilter == label) null else label) },
-                    label = { Text(label, fontSize = 12.sp) }
-                )
+                TopTab(label, vm.typeFilter == label) { vm.setType(if (vm.typeFilter == label) null else label) }
+            }
+            items(vm.bouquetChips) { label ->
+                TopTab(label, vm.typeFilter == label) { vm.setType(if (vm.typeFilter == label) null else label) }
             }
             if (vm.checking) {
                 item {
                     Text(
                         "جارٍ الفحص...",
-                        color = Color.Gray,
+                        color = Color.LightGray,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
                     )
@@ -298,6 +301,7 @@ fun HomeScreen(vm: ChannelsViewModel) {
                 }
                 else -> {
                     // أعمدة ضيقة تظهر تدريجياً: الدول | التصنيفات | القنوات
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         EntryColumn(
                             entries = vm.countryEntries,
@@ -318,13 +322,28 @@ fun HomeScreen(vm: ChannelsViewModel) {
                             )
                         }
                         if (vm.selectedCategory != null || vm.query.isNotBlank()) {
-                            ChannelColumn(vm, channelFocus, Modifier.weight(1f))
+                            ChannelColumn(vm, channelFocus, onPlay, Modifier.width(250.dp))
                         }
+                    }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+fun TopTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (selected) Color(0xFFFFC107) else Color.White,
+        fontSize = 14.sp,
+        modifier = Modifier
+            .focusBorder()
+            .clickable(onClick = onClick)
+            .background(Color(0x40000000), RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    )
 }
 
 private fun countText(total: Int, ok: Int, checked: Int) =
@@ -339,7 +358,7 @@ fun EntryColumn(
     focusRequester: FocusRequester?,
     onClick: (String) -> Unit
 ) {
-    Box(modifier.fillMaxHeight().background(Color(0xFF0F141E), RoundedCornerShape(8.dp))) {
+    Box(modifier.fillMaxHeight().background(Color(0xB30F141E), RoundedCornerShape(8.dp))) {
         if (entries.isEmpty()) {
             Text(hint, color = Color.Gray, fontSize = 12.sp, modifier = Modifier.align(Alignment.Center))
         } else {
@@ -359,7 +378,7 @@ fun EntryColumn(
                             )
                             .focusBorder()
                             .background(
-                                if (selected) Color(0xFF1F4E79) else Color(0xFF1A2231),
+                                if (selected) Color(0xCC1F4E79) else Color(0x801A2231),
                                 RoundedCornerShape(8.dp)
                             )
                             .clickable { onClick(e.key) }
@@ -389,9 +408,9 @@ fun EntryColumn(
 }
 
 @Composable
-fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, modifier: Modifier) {
+fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, onPlay: (Channel) -> Unit, modifier: Modifier) {
     val list = vm.visibleChannels
-    Box(modifier.fillMaxSize().background(Color(0xFF0F141E), RoundedCornerShape(8.dp))) {
+    Box(modifier.fillMaxHeight().background(Color(0xB30F141E), RoundedCornerShape(8.dp))) {
         if (list.isEmpty()) {
             val hint = when {
                 vm.checking -> "جارٍ البحث عن القنوات العاملة..."
@@ -415,7 +434,7 @@ fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, modifie
                         modifier = if (ch.url == list.first().url) Modifier.focusRequester(focusRequester) else Modifier,
                         channel = ch,
                         favorite = ch.url in vm.favorites,
-                        onClick = { vm.playing = ch },
+                        onClick = { onPlay(ch) },
                         onFavorite = { vm.toggleFavorite(ch) }
                     )
                 }
@@ -436,7 +455,7 @@ fun ChannelRow(
         modifier
             .fillMaxWidth()
             .focusBorder()
-            .background(Color(0xFF1A2231), RoundedCornerShape(8.dp))
+            .background(Color(0x801A2231), RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(6.dp),
         verticalAlignment = Alignment.CenterVertically

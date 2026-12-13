@@ -277,7 +277,16 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun categoryOrder(label: String): Int {
         val i = Categories.typeLabels.indexOf(label)
-        return if (i < 0) 100 else i
+        if (i >= 0) return i
+        val b = Categories.bouquetLabels.indexOf(label)
+        return if (b >= 0) 20 + b else 100
+    }
+
+    /** الباقات الموجودة فعلاً في القائمة المحمّلة (تظهر كأيقونات سريعة). */
+    val bouquetChips: List<String> by derivedStateOf {
+        val present = HashSet<String>()
+        for (ch in channels) present.addAll(ch.categories)
+        Categories.bouquetLabels.filter { it in present }
     }
 
     /** عمود الدول. */

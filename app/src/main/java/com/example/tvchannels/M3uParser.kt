@@ -69,6 +69,28 @@ object Categories {
     fun labels(group: String): List<String> = group.split(';').map { label(it) }.distinct()
 
     val typeLabels: List<String> = typeKeys.map { label(it) }
+
+    /**
+     * الباقات: تُعرَّف بكلمات تظهر في اسم القناة. لإضافة باقة جديدة أضف سطراً هنا
+     * (الكلمات بالإنجليزية أو العربية، بحروف صغيرة).
+     */
+    private val bouquets: List<Pair<String, List<String>>> = listOf(
+        "📦 إم بي سي" to listOf("mbc", "ام بي سي"),
+        "📦 بي إن سبورت" to listOf("bein", "be in sport", "بي ان سبورت"),
+        "📦 الجزيرة" to listOf("jazeera", "الجزيره"),
+        "📦 روتانا" to listOf("rotana", "روتانا"),
+        "📦 أو إس إن" to listOf("osn"),
+        "📦 دبي" to listOf("dubai", "دبي"),
+        "📦 أبوظبي" to listOf("abu dhabi", "abudhabi", "ابوظبي"),
+        "📦 سكاي نيوز" to listOf("sky news", "سكاي نيوز"),
+        "📦 بي بي سي" to listOf("bbc"),
+        "📦 نتفليكس" to listOf("netflix", "نتفليكس")
+    ).map { (label, keys) -> label to keys.map { normalize(it) } }
+
+    val bouquetLabels: List<String> = bouquets.map { it.first }
+
+    fun bouquetsOf(normName: String): List<String> =
+        bouquets.filter { (_, keys) -> keys.any { normName.contains(it) } }.map { it.first }
 }
 
 data class Channel(
@@ -82,7 +104,7 @@ data class Channel(
     val country: String = ""
 ) {
     val norm: String = normalize(name)
-    val categories: List<String> = Categories.labels(group)
+    val categories: List<String> = Categories.labels(group) + Categories.bouquetsOf(norm)
 }
 
 object M3uParser {
