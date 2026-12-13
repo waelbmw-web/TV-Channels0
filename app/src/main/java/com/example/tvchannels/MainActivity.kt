@@ -44,7 +44,10 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -200,6 +203,7 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
         vm.checkMatching()
     }
 
+    var showMyList by remember { mutableStateOf(false) }
     val countryFocus = remember { FocusRequester() }
     val categoryFocus = remember { FocusRequester() }
     val channelFocus = remember { FocusRequester() }
@@ -229,6 +233,13 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
     // زر الرجوع يغلق آخر عمود مفتوح
     BackHandler(enabled = vm.selectedCountry != null || vm.playing != null) {
         if (vm.selectedCountry != null) vm.backLevel() else onHide()
+    }
+
+    if (showMyList) {
+        MyListDialog(
+            vm = vm,
+            onDismiss = { showMyList = false }
+        )
     }
 
     Column(
@@ -267,6 +278,23 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
                     )
                 }
             }
+            item {
+                TopTab("➕ مصادر إضافية", vm.sourceUrl == EXTRA_SOURCE.url) {
+                    vm.setSource(
+                        if (vm.sourceUrl == EXTRA_SOURCE.url) PRESET_SOURCES[0].url else EXTRA_SOURCE.url
+                    )
+                }
+            }
+            item {
+                TopTab("📂 قائمتي", vm.customSource) {
+                    when {
+                        vm.myListUrl.isBlank() -> showMyList = true
+                        vm.customSource -> vm.setSource(PRESET_SOURCES[0].url)
+                        else -> vm.setSource(vm.myListUrl)
+                    }
+                }
+            }
+            item { TopTab("✏️ تعديل قائمتي", false) { showMyList = true } }
             item { TopTab("العاملة فقط", vm.onlyWorking) { vm.onlyWorking = !vm.onlyWorking } }
             item { TopTab("🌐 الكل", vm.typeFilter == null) { vm.setType(null) } }
             items(Categories.typeLabels) { label ->
@@ -489,4 +517,51 @@ fun ChannelRow(
             )
         }
     }
+}
+
+/** نافذة إدخال قائمة المستخدم: رابط M3U جاهز، أو بيانات حساب Xtream. */
+@Composable
+fun MyListDialog(vm: ChannelsViewModel, onDismiss: () -> Unit) {
+    var m3u by remember { mutableStateOf(if (vm.myListUrl.contains("get.php")) "" else vm.myListUrl) }
+    var server by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("قائمتي (اشتراكك المرخّص)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("الخيار 1: رابط قائمة M3U", fontSize = 12.sp)
+                OutlinedTextField(
+                    value = m3u, onValueChange = { m3u = it }, singleLine = true,
+                    placeholder = { Text("http://...") }
+                )
+                Text("الخيار 2: حساب Xtream", fontSize = 12.sp)
+                OutlinedTextField(
+                    value = server, onValueChange = { server = it }, singleLine = true,
+                    placeholder = { Text("الخادم مع المنفذ  مثل  host:8080") }
+                )
+                OutlinedTextField(
+                    value = user, onValueChange = { user = it }, singleLine = true,
+                    placeholder = { Text("اسم المستخدم") }
+                )
+                OutlinedTextField(
+                    value = pass, onValueChange = { pass = it }, singleLine = true,
+                    placeholder = { Text("كلمة المرور") }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val url = when {
+                    m3u.isNotBlank() -> m3u.trim()
+                    server.isNotBlank() && user.isNotBlank() -> vm.xtreamUrl(server, user, pass)
+                    else -> ""
+                }
+                if (url.isNotBlank()) vm.saveMyList(url)
+                onDismiss()
+            }) { Text("حفظ وتفعيل") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
 }

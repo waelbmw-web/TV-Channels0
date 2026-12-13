@@ -152,6 +152,17 @@ fun PlayerScreen(
                             AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                             AndroidKeyEvent.KEYCODE_ENTER,
                             AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> { onShowMenu(); true }
+                            AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                            AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                player.seekTo(player.currentPosition + 10_000); true
+                            }
+                            AndroidKeyEvent.KEYCODE_DPAD_LEFT,
+                            AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                player.seekTo(maxOf(0L, player.currentPosition - 10_000)); true
+                            }
+                            AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                if (player.isPlaying) player.pause() else player.play(); true
+                            }
                             AndroidKeyEvent.KEYCODE_CHANNEL_UP,
                             AndroidKeyEvent.KEYCODE_MEDIA_NEXT,
                             AndroidKeyEvent.KEYCODE_DPAD_UP -> { onStep(1); true }

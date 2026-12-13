@@ -31,6 +31,12 @@ val PRESET_SOURCES = listOf(
     Source("قنوات عربية", "$BASE/languages/ara.m3u")
 )
 
+/** مصادر مدمجة: عدة قوائم عامة معاً (يُفصل بينها بسطر جديد). */
+val EXTRA_SOURCE = Source(
+    "مصادر إضافية",
+    "$BASE/index.m3u\nhttps://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
+)
+
 private const val DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
@@ -96,6 +102,11 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     var onlyWorking by mutableStateOf(true)
     var playing by mutableStateOf<Channel?>(null)
 
+    /** رابط قائمة المستخدم الخاصة (M3U أو Xtream) إن وُجدت. */
+    var myListUrl by mutableStateOf(prefs.getString("mylist", "")!!); private set
+    val customSource: Boolean get() = myListUrl.isNotBlank() && sourceUrl == myListUrl
+    private val workingFilter: Boolean get() = onlyWorking && !customSource
+
     /** نوع المحتوى المختار من الأيقونات السريعة (مثل "📰 أخبار")، أو null للكل. */
     var typeFilter by mutableStateOf<String?>(null); private set
 
@@ -116,7 +127,25 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- التحميل والتحديث ----------
 
-    private fun cacheFile(): File = File(cacheDir, "playlist_${sourceUrl.hashCode()}.m3u")
+    private fun urls(): List<String> = sourceUrl.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+
+    private fun cacheFile(url: String): File = File(cacheDir, "playlist_${url.hashCode()}.m3u")
+
+    /** حفظ قائمة المستخدم وتفعيلها. */
+    fun saveMyList(url: String) {
+        myListUrl = url.trim()
+        prefs.edit().putString("mylist", myListUrl).apply()
+        if (myListUrl.isNotBlank()) setSource(myListUrl)
+    }
+
+    /** يبني رابط M3U من بيانات حساب Xtream (الخادم واسم المستخدم وكلمة المرور). */
+    fun xtreamUrl(server: String, user: String, pass: String): String {
+        var base = server.trim().trimEnd('/')
+        if (!base.startsWith("http")) base = "http://$base"
+        val u = java.net.URLEncoder.encode(user.trim(), "UTF-8")
+        val p = java.net.URLEncoder.encode(pass.trim(), "UTF-8")
+        return "$base/get.php?username=$u&password=$p&type=m3u_plus&output=ts"
+    }
 
     fun setSource(url: String) {
         sourceUrl = url.trim()
@@ -150,32 +179,39 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         loading = channels.isEmpty()
         error = null
         viewModelScope.launch {
+            val list0 = urls()
             // 1) عرض النسخة المحفوظة فوراً لتسريع الفتح
             if (channels.isEmpty()) {
                 val cached = withContext(Dispatchers.IO) {
-                    try {
-                        val f = cacheFile()
-                        if (f.exists()) M3uParser.parse(f.readText()) else null
-                    } catch (e: Exception) { null }
+                    list0.flatMap { u ->
+                        try {
+                            val f = cacheFile(u)
+                            if (f.exists()) M3uParser.parse(f.readText()) else emptyList()
+                        } catch (e: Exception) { emptyList() }
+                    }.distinctBy { it.url }
                 }
-                if (!cached.isNullOrEmpty() && channels.isEmpty()) {
+                if (cached.isNotEmpty() && channels.isEmpty()) {
                     channels = cached
                     loading = false
                 }
             }
-            // 2) جلب القائمة الحديثة
+            // 2) جلب القوائم الحديثة (فشل مصدر واحد لا يوقف الباقي)
             try {
                 val list = withContext(Dispatchers.IO) {
-                    val req = Request.Builder().url(sourceUrl).build()
-                    client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                        val text = resp.body?.string().orEmpty()
-                        val parsed = M3uParser.parse(text)
-                        if (parsed.isNotEmpty()) {
-                            try { cacheFile().writeText(text) } catch (_: Exception) { }
-                        }
-                        parsed
-                    }
+                    list0.flatMap { u ->
+                        try {
+                            val req = Request.Builder().url(u).build()
+                            client.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                                val text = resp.body?.string().orEmpty()
+                                val parsed = M3uParser.parse(text)
+                                if (parsed.isNotEmpty()) {
+                                    try { cacheFile(u).writeText(text) } catch (_: Exception) { }
+                                }
+                                parsed
+                            }
+                        } catch (e: Exception) { emptyList() }
+                    }.distinctBy { it.url }
                 }
                 if (list.isNotEmpty()) channels = list
                 else if (channels.isEmpty()) error = "لم يتم العثور على قنوات في هذه القائمة"
@@ -192,6 +228,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- فحص القنوات (عند الحاجة فقط) ----------
 
     private fun checkChannels(list: List<Channel>) {
+        if (customSource) return
         val todo = list.filter { it.url !in status && it.url !in inFlight }
         if (todo.isEmpty()) return
         val myEpoch = epoch
@@ -242,7 +279,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** عند البحث أو اختيار نوع: افحص القنوات المطابقة (حتى 200 قناة). */
     fun checkMatching() {
-        if (query.isBlank()) return
+        if (query.isBlank() || customSource) return
         checkChannels(allMatching().take(200))
     }
 
@@ -297,7 +334,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 val all = tree.getValue(code).values.flatten().distinctBy { it.url }
                 val ok = okCount(all)
                 val chk = checkedCount(all)
-                if (onlyWorking && chk == all.size && ok == 0) null
+                if (workingFilter && chk == all.size && ok == 0) null
                 else Entry(code, countryName(code), all.size, ok, chk, flagOf(code))
             }
     }
@@ -310,7 +347,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             val cl = cats.getValue(cat)
             val ok = okCount(cl)
             val chk = checkedCount(cl)
-            if (onlyWorking && chk == cl.size && ok == 0) null
+            if (workingFilter && chk == cl.size && ok == 0) null
             else Entry(cat, cat, cl.size, ok, chk)
         }
     }
@@ -324,7 +361,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             query.isNotBlank() -> allMatching().take(300)
             else -> emptyList()
         }
-        if (onlyWorking) base.filter { status[it.url] == true } else base
+        if (workingFilter) base.filter { status[it.url] == true } else base
     }
 
     /** اختيار نوع من الأيقونات السريعة (أو null لإلغائه). */

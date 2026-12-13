@@ -84,10 +84,24 @@ object Categories {
         "📦 أبوظبي" to listOf("abu dhabi", "abudhabi", "ابوظبي"),
         "📦 سكاي نيوز" to listOf("sky news", "سكاي نيوز"),
         "📦 بي بي سي" to listOf("bbc"),
-        "📦 نتفليكس" to listOf("netflix", "نتفليكس")
+        "📦 نتفليكس" to listOf("netflix", "نتفليكس"),
+        "🇹🇷 تركي" to listOf("turk", "turkish", "تركي", "تركيا", "dizi"),
+        "🗣️ مدبلج" to listOf("dubbed", "dublaj", "مدبلج", "مدبلجه", "دوبلاج")
     ).map { (label, keys) -> label to keys.map { normalize(it) } }
 
     val bouquetLabels: List<String> = bouquets.map { it.first }
+
+    private val inferRules: List<Pair<String, List<String>>> = listOf(
+        label("movies") to listOf("movie", "movies", "film", "films", "vod", "cinema", "افلام", "فيلم", "سينما"),
+        label("series") to listOf("series", "serie", "dizi", "drama", "مسلسل", "مسلسلات", "حلقات")
+    )
+
+    /** يستنتج نوع المحتوى (أفلام/مسلسلات) من الاسم أو المجموعة، لقوائم الأفلام والمسلسلات. */
+    fun inferred(normText: String): List<String> {
+        val padded = " " + normText.replace(Regex("[^\\p{L}\\p{N}]+"), " ") + " "
+        return inferRules.filter { (_, keys) -> keys.any { padded.contains(" $it ") || (it.length > 3 && it[0] > 'ؠ' && padded.contains(it)) } }
+            .map { it.first }
+    }
 
     fun bouquetsOf(normName: String): List<String> =
         bouquets.filter { (_, keys) -> keys.any { normName.contains(it) } }.map { it.first }
@@ -104,7 +118,10 @@ data class Channel(
     val country: String = ""
 ) {
     val norm: String = normalize(name)
-    val categories: List<String> = Categories.labels(group) + Categories.bouquetsOf(norm)
+    val categories: List<String> = run {
+        val text = norm + " " + normalize(group)
+        (Categories.labels(group) + Categories.inferred(text) + Categories.bouquetsOf(text)).distinct()
+    }
 }
 
 object M3uParser {
