@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
                             menuVisible = showMenu,
                             onShowMenu = { menuVisible = true },
                             onStep = { vm.step(it) },
-                            onFail = { vm.markDead(it.url) }
+                            onFail = { vm.onPlayFail(it) }
                         )
                     }
                     // القوائم شفافة فوق الفيديو، تظهر وتختفي بزر OK
@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
                         HomeScreen(
                             vm,
                             onHide = { if (vm.playing != null) menuVisible = false },
-                            onPlay = { vm.playing = it; menuVisible = false }
+                            onPlay = { vm.play(it); menuVisible = false }
                         )
                     }
                 }

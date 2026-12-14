@@ -85,6 +85,21 @@ object Categories {
         "📦 سكاي نيوز" to listOf("sky news", "سكاي نيوز"),
         "📦 بي بي سي" to listOf("bbc"),
         "📦 نتفليكس" to listOf("netflix", "نتفليكس"),
+        "📰 الأخبار الأساسية" to listOf(
+            "aljazeera", "al jazeera", "الجزيره", "alarabiya", "al arabiya", "العربيه", "al hadath", "الحدث",
+            "sky news arabia", "bbc arabic", "france 24", "فرانس 24", "dw arabic", "rt arabic", "روسيا اليوم",
+            "almayadeen", "al mayadeen", "الميادين", "cnn arabic", "alhurra", "الحره", "trt arabi", "alghad", "الغد"
+        ),
+        "🏆 رياضة أساسية" to listOf(
+            "ssc", "saudi sport", "ksa sport", "abu dhabi sport", "dubai sport", "alkass", "al kass", "الكاس",
+            "oman sport", "kuwait sport", "الكويت الرياضيه", "sharjah sport", "bahrain sport"
+        ),
+        "🎶 أغاني أساسية" to listOf(
+            "mazzika", "mazika", "melody", "wanasah", "روتانا موسيقى", "rotana music", "rotana clip", "nogoum"
+        ),
+        "🧒 أطفال أساسية" to listOf(
+            "spacetoon", "سبيس تون", "mbc 3", "mbc3", "cartoon network", "jeem", "baraem", "toyor", "طيور الجنه", "karameesh", "كراميش"
+        ),
         "🇹🇷 تركي" to listOf("turk", "turkish", "تركي", "تركيا", "dizi"),
         "🗣️ مدبلج" to listOf("dubbed", "dublaj", "مدبلج", "مدبلجه", "دوبلاج")
     ).map { (label, keys) -> label to keys.map { normalize(it) } }
@@ -115,7 +130,11 @@ data class Channel(
     val referrer: String? = null,
     val userAgent: String? = null,
     /** رمز الدولة بحرفين كبيرين (مثل SA) أو فارغ إن لم يُعرف. */
-    val country: String = ""
+    val country: String = "",
+    /** روابط بديلة لنفس القناة (تُجرَّب تلقائياً إذا فشل الرابط الأساسي). */
+    val alts: List<String> = emptyList(),
+    /** معرّف ثابت للقناة (رابطها الأساسي الأصلي) حتى لو تبدّل الرابط المشغَّل. */
+    val key: String = url
 ) {
     val norm: String = normalize(name)
     val categories: List<String> = run {
@@ -136,7 +155,29 @@ object M3uParser {
         return if (up == "UK") "GB" else up
     }
 
-    fun parse(text: String): List<Channel> {
+    private val qualityRegex = Regex("""(\d{3,4})p""")
+    private val tagRegex = Regex("""\(.*?\)|\[.*?]""")
+
+    private fun qualityOf(name: String): Int =
+        qualityRegex.find(name)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    /** يجمع روابط القناة الواحدة: الأعلى جودة أساسي والباقي بدائل. */
+    private fun mergeSameChannel(list: List<Channel>): List<Channel> {
+        val groups = LinkedHashMap<String, MutableList<Channel>>()
+        for (ch in list) {
+            val clean = normalize(ch.name.replace(tagRegex, " ")).replace(Regex("\\s+"), " ")
+            groups.getOrPut(ch.country + "|" + clean) { mutableListOf() }.add(ch)
+        }
+        return groups.values.map { l ->
+            if (l.size == 1) l[0]
+            else {
+                val sorted = l.sortedByDescending { qualityOf(it.name) }
+                sorted[0].copy(alts = sorted.drop(1).map { it.url }.take(4))
+            }
+        }
+    }
+
+    fun parse(text: String, merge: Boolean = true): List<Channel> {
         val result = ArrayList<Channel>()
         var name: String? = null
         var logo: String? = null
@@ -185,6 +226,7 @@ object M3uParser {
             }
         }
         // إزالة التكرار: الرابط المكرر يسبب انهيار القوائم
-        return result.distinctBy { it.url }
+        val unique = result.distinctBy { it.url }
+        return if (merge) mergeSameChannel(unique) else unique
     }
 }

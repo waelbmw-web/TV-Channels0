@@ -186,7 +186,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                     list0.flatMap { u ->
                         try {
                             val f = cacheFile(u)
-                            if (f.exists()) M3uParser.parse(f.readText()) else emptyList()
+                            if (f.exists()) M3uParser.parse(f.readText(), !customSource) else emptyList()
                         } catch (e: Exception) { emptyList() }
                     }.distinctBy { it.url }
                 }
@@ -204,7 +204,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                             client.newCall(req).execute().use { resp ->
                                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                                 val text = resp.body?.string().orEmpty()
-                                val parsed = M3uParser.parse(text)
+                                val parsed = M3uParser.parse(text, !customSource)
                                 if (parsed.isNotEmpty()) {
                                     try { cacheFile(u).writeText(text) } catch (_: Exception) { }
                                 }
@@ -239,7 +239,9 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     gate.withPermit {
                         if (myEpoch == epoch) {
-                            status[ch.url] = check(ch)
+                            val ok = check(ch)
+                            status[ch.url] = ok != null
+                            if (ok != null) best[ch.key] = ok
                             inFlight.remove(ch.url)
                         }
                     }
@@ -249,9 +251,15 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun check(ch: Channel): Boolean = withContext(Dispatchers.IO) {
+    /** يفحص الرابط الأساسي ثم البدائل، ويرجع أول رابط يعمل أو null. */
+    private suspend fun check(ch: Channel): String? {
+        for (u in listOf(ch.url) + ch.alts) if (probe(ch, u)) return u
+        return null
+    }
+
+    private suspend fun probe(ch: Channel, url: String): Boolean = withContext(Dispatchers.IO) {
         try {
-            val rb = Request.Builder().url(ch.url)
+            val rb = Request.Builder().url(url)
                 .header("User-Agent", ch.userAgent ?: DEFAULT_UA)
                 .header("Range", "bytes=0-2047")
             ch.referrer?.let { rb.header("Referer", it) }
@@ -276,6 +284,22 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun markDead(url: String) { status[url] = false }
+
+    /** أفضل رابط عامل اكتُشف لكل قناة (المفتاح هو رابطها الأساسي). */
+    private val best = HashMap<String, String>()
+
+    /** تشغيل قناة باستخدام أفضل رابط معروف، والبقية تبقى بدائل. */
+    fun play(ch: Channel) {
+        val all = listOf(ch.key) + ch.alts
+        val chosen = best[ch.key]?.takeIf { it in all } ?: ch.url
+        playing = ch.copy(url = chosen, alts = all.filter { it != chosen })
+    }
+
+    /** عند فشل الرابط: جرّب البديل التالي، وإلا اعتبر القناة معطلة. */
+    fun onPlayFail(ch: Channel) {
+        if (ch.alts.isNotEmpty()) playing = ch.copy(url = ch.alts.first(), alts = ch.alts.drop(1))
+        else markDead(ch.key)
+    }
 
     /** عند البحث أو اختيار نوع: افحص القنوات المطابقة (حتى 200 قناة). */
     fun checkMatching() {
@@ -405,8 +429,8 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     fun step(delta: Int) {
         val list = visibleChannels
         val cur = playing ?: return
-        val i = list.indexOfFirst { it.url == cur.url }
+        val i = list.indexOfFirst { it.url == cur.key }
         if (i < 0 || list.isEmpty()) return
-        playing = list[(i + delta + list.size) % list.size]
+        play(list[(i + delta + list.size) % list.size])
     }
 }
