@@ -42,6 +42,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.ExoPlayer
@@ -59,7 +60,7 @@ fun PlayerScreen(
     val context = LocalContext.current
     // ذاكرة مؤقتة أكبر: تقلل التقطيع في البثوث غير المستقرة
     val player = remember {
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, DefaultRenderersFactory(context).setEnableDecoderFallback(true))
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(20_000, 60_000, 3_000, 6_000)
@@ -70,6 +71,8 @@ fun PlayerScreen(
     }
     val handler = remember { Handler(Looper.getMainLooper()) }
     val retries = remember { intArrayOf(0) }
+    // [0] عدد التقطعات، [1] تجاهل التحميل الناتج عن التقديم، [2] بدأ التشغيل فعلاً
+    val stalls = remember { intArrayOf(0, 0, 0) }
     var buffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
     val focus = remember { FocusRequester() }
@@ -79,14 +82,38 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_BUFFERING && stalls[2] == 1) {
+                    if (stalls[1] == 1) stalls[1] = 0
+                    else {
+                        // تقطع متكرر: اخفض الجودة تدريجياً (إن وفّرت القناة أكثر من جودة)
+                        stalls[0]++
+                        val h = when { stalls[0] >= 5 -> 480; stalls[0] >= 2 -> 720; else -> 0 }
+                        if (h > 0) player.trackSelectionParameters = player.trackSelectionParameters
+                            .buildUpon().setMaxVideoSize(Int.MAX_VALUE, h).build()
+                    }
+                }
                 if (state == Player.STATE_READY) {
+                    stalls[1] = 0
+                    stalls[2] = 1
                     errorText = null
                     retries[0] = 0
                 }
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) stalls[1] = 1
+            }
+
             override fun onPlayerError(error: PlaybackException) {
-                if (retries[0] < 3) {
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    // تأخرنا عن البث المباشر: عد إليه فوراً
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                } else if (retries[0] < 3) {
                     // إعادة اتصال تلقائية قبل الاستسلام
                     retries[0]++
                     errorText = null
@@ -115,6 +142,9 @@ fun PlayerScreen(
         errorText = null
         buffering = true
         retries[0] = 0
+        stalls.fill(0)
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon().clearVideoSizeConstraints().build()
         handler.removeCallbacksAndMessages(null)
         val http = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -130,12 +160,35 @@ fun PlayerScreen(
             .createMediaSource(
                 MediaItem.Builder()
                     .setUri(channel.url)
+                    // ابتعد عن حافة البث المباشر ليتكوّن مخزون يمتص بطء الشبكة
+                    .setLiveConfiguration(
+                        MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(35_000).build()
+                    )
                     .apply { if (channel.hls) setMimeType(MimeTypes.APPLICATION_M3U8) }
                     .build()
             )
         player.setMediaSource(source)
         player.prepare()
         player.play()
+
+        // مراقب التجمّد: 15 ثانية تحميل متواصل = إعادة اتصال، ثم الرابط البديل
+        var waited = 0
+        var reconnects = 0
+        while (true) {
+            delay(1_000)
+            if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) waited++ else waited = 0
+            if (waited >= 15) {
+                waited = 0
+                reconnects++
+                if (reconnects >= 2 && currentChannel.alts.isNotEmpty()) {
+                    onFail(currentChannel)
+                    break
+                }
+                player.stop()
+                player.seekToDefaultPosition()
+                player.prepare()
+            }
+        }
     }
     // عند إخفاء القائمة يعود التركيز إلى الفيديو ليلتقط زر OK
     LaunchedEffect(menuVisible) {

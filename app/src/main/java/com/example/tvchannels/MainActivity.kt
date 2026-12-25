@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(vm.autoStarted) { if (vm.autoStarted) menuVisible = false }
                 val current = vm.playing
                 val showMenu = menuVisible || current == null
+                LaunchedEffect(showMenu) { vm.watching = !showMenu }
                 Box(
                     Modifier
                         .fillMaxSize()

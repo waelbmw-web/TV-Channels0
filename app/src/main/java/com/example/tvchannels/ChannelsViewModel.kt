@@ -8,9 +8,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -139,7 +141,10 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     private var pending by mutableIntStateOf(0)
     val checking: Boolean get() = pending > 0
 
-    private val gate = Semaphore(24)
+    private val gate = Semaphore(10)
+
+    /** true أثناء المشاهدة والقائمة مخفية: يتوقف فحص القنوات مؤقتاً. */
+    var watching by mutableStateOf(false)
     private val inFlight = HashSet<String>()
     private var epoch = 0
     private var lastLoad = 0L
@@ -302,6 +307,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             todo.forEach { ch ->
                 launch {
                     gate.withPermit {
+                        snapshotFlow { watching }.first { !it }
                         if (myEpoch == epoch) {
                             val ok = check(ch)
                             status[ch.url] = ok != null
@@ -370,12 +376,13 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() { saveDeep(); super.onCleared() }
 
     private fun deepTest(ch: Channel, url: String) {
-        if (noCheck || ch.key in deep || !deepInFlight.add(ch.key)) return
+        if (noCheck || playing != null || ch.key in deep || !deepInFlight.add(ch.key)) return
         val myEpoch = epoch
         viewModelScope.launch {
             deepGate.withPermit {
+                if (playing != null) return@withPermit
                 val good = deepProbe(ch, url)
-                if (myEpoch == epoch) {
+                if (myEpoch == epoch && playing == null) {
                     deep[ch.key] = good
                     deepTs[ch.key] = System.currentTimeMillis()
                     if (++deepDirty % 10 == 0) saveDeep()
