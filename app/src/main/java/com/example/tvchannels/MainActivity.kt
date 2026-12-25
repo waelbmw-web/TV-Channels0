@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 var menuVisible by remember { mutableStateOf(true) }
+                LaunchedEffect(vm.autoStarted) { if (vm.autoStarted) menuVisible = false }
                 val current = vm.playing
                 val showMenu = menuVisible || current == null
                 Box(

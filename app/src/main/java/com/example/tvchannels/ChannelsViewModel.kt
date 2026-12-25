@@ -193,6 +193,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 if (cached.isNotEmpty() && channels.isEmpty()) {
                     channels = cached
                     loading = false
+                    autoResume()
                 }
             }
             // 2) جلب القوائم الحديثة (فشل مصدر واحد لا يوقف الباقي)
@@ -213,7 +214,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                         } catch (e: Exception) { emptyList() }
                     }.distinctBy { it.url }
                 }
-                if (list.isNotEmpty()) channels = list
+                if (list.isNotEmpty()) { channels = list; autoResume() }
                 else if (channels.isEmpty()) error = "لم يتم العثور على قنوات في هذه القائمة"
             } catch (e: Exception) {
                 if (channels.isEmpty()) {
@@ -289,7 +290,21 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     private val best = HashMap<String, String>()
 
     /** تشغيل قناة باستخدام أفضل رابط معروف، والبقية تبقى بدائل. */
+    /** يصبح true عندما يبدأ التطبيق بتشغيل آخر قناة تلقائياً (لإخفاء القائمة). */
+    var autoStarted by mutableStateOf(false); private set
+    private var resumed = false
+
+    private fun autoResume() {
+        if (resumed || playing != null || channels.isEmpty()) return
+        val last = prefs.getString("last", null) ?: return
+        val ch = channels.firstOrNull { it.url == last } ?: return
+        resumed = true
+        play(ch)
+        autoStarted = true
+    }
+
     fun play(ch: Channel) {
+        prefs.edit().putString("last", ch.key).apply()
         val all = listOf(ch.key) + ch.alts
         val chosen = best[ch.key]?.takeIf { it in all } ?: ch.url
         playing = ch.copy(url = chosen, alts = all.filter { it != chosen })
