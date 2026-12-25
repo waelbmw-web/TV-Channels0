@@ -1,5 +1,9 @@
 package com.example.tvchannels
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -33,6 +37,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -205,6 +210,7 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
     }
 
     var showMyList by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val countryFocus = remember { FocusRequester() }
     val categoryFocus = remember { FocusRequester() }
     val channelFocus = remember { FocusRequester() }
@@ -306,6 +312,7 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
             item { TopTab("✏️ تعديل قائمتي", false) { showMyList = true } }
             item { TopTab("العاملة فقط", vm.onlyWorking) { vm.onlyWorking = !vm.onlyWorking } }
             item { TopTab("✅ المستقرة فقط", vm.stableOnly) { vm.stableOnly = !vm.stableOnly } }
+            item { TopTab("▶️ يوتيوب", false) { openYouTube(context) } }
             item { TopTab("🌍 حسب الدولة", vm.typeFilter == null) { vm.setType(null) } }
             items(Categories.typeLabels) { label ->
                 TopTab(label, vm.typeFilter == label) { vm.setType(if (vm.typeFilter == label) null else label) }
@@ -372,6 +379,22 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
                     }
                 }
             }
+        }
+    }
+}
+
+/** يفتح تطبيق يوتيوب على التلفاز، وإن لم يوجد فتطبيق SmartTube، وإلا المتصفح. */
+fun openYouTube(context: Context) {
+    val uri = Uri.parse("https://www.youtube.com")
+    val packages = listOf("com.google.android.youtube.tv", "com.google.android.youtube", "com.liskovsoft.smarttubetv", null)
+    for (pkg in packages) {
+        try {
+            val i = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (pkg != null) i.setPackage(pkg)
+            context.startActivity(i)
+            return
+        } catch (_: ActivityNotFoundException) {
+        } catch (_: Exception) {
         }
     }
 }
