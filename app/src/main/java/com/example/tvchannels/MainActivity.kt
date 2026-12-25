@@ -305,6 +305,7 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
             }
             item { TopTab("✏️ تعديل قائمتي", false) { showMyList = true } }
             item { TopTab("العاملة فقط", vm.onlyWorking) { vm.onlyWorking = !vm.onlyWorking } }
+            item { TopTab("✅ المستقرة فقط", vm.stableOnly) { vm.stableOnly = !vm.stableOnly } }
             item { TopTab("🌍 حسب الدولة", vm.typeFilter == null) { vm.setType(null) } }
             items(Categories.typeLabels) { label ->
                 TopTab(label, vm.typeFilter == label) { vm.setType(if (vm.typeFilter == label) null else label) }
@@ -483,6 +484,7 @@ fun ChannelColumn(
                         modifier = if (ch.url == list.first().url) Modifier.focusRequester(focusRequester) else Modifier,
                         channel = ch,
                         flag = if (showFlag) flagOf(ch.country) else null,
+                        stable = vm.deep[ch.key] == true,
                         favorite = ch.url in vm.favorites,
                         onClick = { onPlay(ch) },
                         onFavorite = { vm.toggleFavorite(ch) }
@@ -498,6 +500,7 @@ fun ChannelRow(
     modifier: Modifier = Modifier,
     channel: Channel,
     flag: String? = null,
+    stable: Boolean = false,
     favorite: Boolean,
     onClick: () -> Unit,
     onFavorite: () -> Unit
@@ -524,7 +527,7 @@ fun ChannelRow(
             )
         }
         Text(
-            if (flag != null) "$flag  ${channel.name}" else channel.name,
+            (if (stable) "✅ " else "") + (if (flag != null) "$flag  ${channel.name}" else channel.name),
             color = Color.White,
             fontSize = 13.sp,
             maxLines = 2,

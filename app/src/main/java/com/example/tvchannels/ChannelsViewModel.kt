@@ -41,6 +41,7 @@ private const val DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
 private const val STALE_MS = 15 * 60 * 1000L
+private const val DEEP_TTL_MS = 6 * 60 * 60 * 1000L
 
 private val ARAB_COUNTRIES = setOf(
     "SA", "EG", "AE", "JO", "LB", "IQ", "SY", "PS", "KW", "QA", "BH", "OM",
@@ -123,7 +124,17 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     private var epoch = 0
     private var lastLoad = 0L
 
-    init { load() }
+    // ---- اختبار الثبات الفعلي: هل يصل البث أسرع من وقت تشغيله؟ ----
+    /** نتيجة اختبار السرعة لكل قناة (المفتاح هو رابطها الأساسي): true مستقرة، false بطيئة. */
+    val deep = mutableStateMapOf<String, Boolean>()
+    private val deepTs = HashMap<String, Long>()
+    private val deepInFlight = HashSet<String>()
+    private val deepGate = Semaphore(4)
+    private var deepDirty = 0
+    var stableOnly by mutableStateOf(true)
+    private val stableFilter: Boolean get() = stableOnly && !customSource
+
+    init { loadDeep(); load() }
 
     // ---------- التحميل والتحديث ----------
 
@@ -157,6 +168,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** زر التحديث: يعيد التحميل ويعيد فحص القنوات. */
     fun refreshAll() {
+        deep.clear(); deepTs.clear()
         resetState()
         load()
     }
@@ -242,7 +254,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                         if (myEpoch == epoch) {
                             val ok = check(ch)
                             status[ch.url] = ok != null
-                            if (ok != null) best[ch.key] = ok
+                            if (ok != null) { best[ch.key] = ok; deepTest(ch, ok) }
                             inFlight.remove(ch.url)
                         }
                     }
@@ -285,6 +297,121 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun markDead(url: String) { status[url] = false }
+
+    // ---------- اختبار الثبات ----------
+
+    private fun loadDeep() {
+        val now = System.currentTimeMillis()
+        for (line in prefs.getStringSet("deep", emptySet()).orEmpty()) {
+            val p = line.split("|", limit = 3)
+            if (p.size != 3) continue
+            val ts = p[1].toLongOrNull() ?: continue
+            if (now - ts < DEEP_TTL_MS) { deep[p[2]] = p[0] == "1"; deepTs[p[2]] = ts }
+        }
+    }
+
+    private fun saveDeep() {
+        val now = System.currentTimeMillis()
+        val lines = deep.entries.take(3000).map { "${if (it.value) 1 else 0}|${deepTs[it.key] ?: now}|${it.key}" }.toSet()
+        prefs.edit().putStringSet("deep", lines).apply()
+    }
+
+    override fun onCleared() { saveDeep(); super.onCleared() }
+
+    private fun deepTest(ch: Channel, url: String) {
+        if (customSource || ch.key in deep || !deepInFlight.add(ch.key)) return
+        val myEpoch = epoch
+        viewModelScope.launch {
+            deepGate.withPermit {
+                val good = deepProbe(ch, url)
+                if (myEpoch == epoch) {
+                    deep[ch.key] = good
+                    deepTs[ch.key] = System.currentTimeMillis()
+                    if (++deepDirty % 10 == 0) saveDeep()
+                }
+            }
+            deepInFlight.remove(ch.key)
+        }
+    }
+
+    private suspend fun deepProbe(ch: Channel, url: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (url.contains(".m3u8", ignoreCase = true)) probeHls(ch, url) else probeRaw(ch, url)
+        } catch (e: Exception) { false }
+    }
+
+    private fun reqOf(ch: Channel, u: String): Request {
+        val b = Request.Builder().url(u).header("User-Agent", ch.userAgent ?: DEFAULT_UA)
+        ch.referrer?.let { b.header("Referer", it) }
+        return b.build()
+    }
+
+    private fun fetchText(r: Request): String? =
+        checkClient.newCall(r).execute().use { resp ->
+            if (resp.isSuccessful) resp.peekBody(262144).string() else null
+        }
+
+    /** بث مباشر مستمر: يجب أن يصل 400KB خلال 6 ثوانٍ. */
+    private fun probeRaw(ch: Channel, url: String): Boolean {
+        val t0 = System.nanoTime()
+        return checkClient.newCall(reqOf(ch, url)).execute().use { resp ->
+            val s = if (resp.isSuccessful) resp.body?.byteStream() else null
+            if (s == null) false
+            else {
+                val buf = ByteArray(16384)
+                var total = 0
+                while (total < 400_000 && System.nanoTime() - t0 < 6_000_000_000L) {
+                    val n = s.read(buf)
+                    if (n <= 0) break
+                    total += n
+                }
+                total >= 400_000 && System.nanoTime() - t0 < 6_000_000_000L
+            }
+        }
+    }
+
+    /** HLS: حمّل آخر مقطع؛ يجب أن يُحمَّل أسرع من مدة تشغيله. */
+    private fun probeHls(ch: Channel, url: String): Boolean {
+        var base = url
+        var text = fetchText(reqOf(ch, base)) ?: return false
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            val ls = text.lines()
+            val idx = ls.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+            val uri = ls.drop(idx + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: return false
+            base = java.net.URI(base).resolve(uri.trim()).toString()
+            text = fetchText(reqOf(ch, base)) ?: return false
+        }
+        var dur = 0.0
+        var seg: String? = null
+        val lines = text.lines()
+        for ((i, raw) in lines.withIndex()) {
+            val l = raw.trim()
+            if (l.startsWith("#EXTINF:")) {
+                val d = l.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()
+                if (next != null) { dur = d; seg = next }
+            }
+        }
+        val segRef = seg ?: return false
+        if (dur <= 0.0) dur = 6.0
+        val full = java.net.URI(base).resolve(segRef).toString()
+        val t0 = System.nanoTime()
+        return checkClient.newCall(reqOf(ch, full)).execute().use { resp ->
+            val s = if (resp.isSuccessful) resp.body?.byteStream() else null
+            if (s == null) false
+            else {
+                val buf = ByteArray(32768)
+                var total = 0
+                while (total < 4_000_000) {
+                    val n = s.read(buf)
+                    if (n <= 0) break
+                    total += n
+                }
+                val sec = (System.nanoTime() - t0) / 1e9
+                total > 20_000 && sec <= maxOf(1.5, dur * 0.8)
+            }
+        }
+    }
 
     /** أفضل رابط عامل اكتُشف لكل قناة (المفتاح هو رابطها الأساسي). */
     private val best = HashMap<String, String>()
@@ -419,7 +546,11 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             query.isNotBlank() -> allMatching().take(300)
             else -> emptyList()
         }
-        if (workingFilter) base.filter { status[it.url] == true } else base
+        val filtered = if (workingFilter) {
+            base.filter { status[it.url] == true && (!stableFilter || deep[it.key] != false) }
+        } else base
+        // القنوات التي نجح اختبار ثباتها تظهر أولاً
+        if (customSource) filtered else filtered.sortedByDescending { if (deep[it.key] == true) 1 else 0 }
     }
 
     /** اختيار نوع من الأيقونات السريعة (أو null لإلغائه). */
