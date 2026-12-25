@@ -231,6 +231,14 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
             runCatching { channelFocus.requestFocus() }
         }
     }
+    // عند اختيار نوع من الأيقونات العلوية: قائمة قنوات مسطحة، والتركيز على أول قناة
+    LaunchedEffect(vm.typeFilter) {
+        if (vm.typeFilter != null) {
+            withTimeoutOrNull(20_000) { snapshotFlow { vm.visibleChannels.isNotEmpty() }.first { it } }
+            delay(100)
+            runCatching { channelFocus.requestFocus() }
+        }
+    }
     // زر الرجوع يغلق آخر عمود مفتوح
     BackHandler(enabled = vm.selectedCountry != null || vm.playing != null) {
         if (vm.selectedCountry != null) vm.backLevel() else onHide()
@@ -297,7 +305,7 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
             }
             item { TopTab("✏️ تعديل قائمتي", false) { showMyList = true } }
             item { TopTab("العاملة فقط", vm.onlyWorking) { vm.onlyWorking = !vm.onlyWorking } }
-            item { TopTab("🌐 الكل", vm.typeFilter == null) { vm.setType(null) } }
+            item { TopTab("🌍 حسب الدولة", vm.typeFilter == null) { vm.setType(null) } }
             items(Categories.typeLabels) { label ->
                 TopTab(label, vm.typeFilter == label) { vm.setType(if (vm.typeFilter == label) null else label) }
             }
@@ -331,6 +339,12 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
                 else -> {
                     // أعمدة ضيقة تظهر تدريجياً: الدول | التصنيفات | القنوات
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    if (vm.typeFilter != null) {
+                        // نوع مختار: قنوات هذا النوع فقط، دون تقسيم حسب الدولة
+                        Row(Modifier.fillMaxSize()) {
+                            ChannelColumn(vm, channelFocus, onPlay, Modifier.width(340.dp), showFlag = true)
+                        }
+                    } else
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         EntryColumn(
                             entries = vm.countryEntries,
@@ -437,13 +451,19 @@ fun EntryColumn(
 }
 
 @Composable
-fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, onPlay: (Channel) -> Unit, modifier: Modifier) {
+fun ChannelColumn(
+    vm: ChannelsViewModel,
+    focusRequester: FocusRequester,
+    onPlay: (Channel) -> Unit,
+    modifier: Modifier,
+    showFlag: Boolean = false
+) {
     val list = vm.visibleChannels
     Box(modifier.fillMaxHeight().background(Color(0xB30F141E), RoundedCornerShape(8.dp))) {
         if (list.isEmpty()) {
             val hint = when {
                 vm.checking -> "جارٍ البحث عن القنوات العاملة..."
-                vm.selectedCategory == null && vm.query.isBlank() -> "اختر تصنيفاً"
+                vm.selectedCategory == null && vm.query.isBlank() && vm.typeFilter == null -> "اختر تصنيفاً"
                 else -> "لا توجد قنوات عاملة"
             }
             Text(
@@ -462,6 +482,7 @@ fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, onPlay:
                     ChannelRow(
                         modifier = if (ch.url == list.first().url) Modifier.focusRequester(focusRequester) else Modifier,
                         channel = ch,
+                        flag = if (showFlag) flagOf(ch.country) else null,
                         favorite = ch.url in vm.favorites,
                         onClick = { onPlay(ch) },
                         onFavorite = { vm.toggleFavorite(ch) }
@@ -476,6 +497,7 @@ fun ChannelColumn(vm: ChannelsViewModel, focusRequester: FocusRequester, onPlay:
 fun ChannelRow(
     modifier: Modifier = Modifier,
     channel: Channel,
+    flag: String? = null,
     favorite: Boolean,
     onClick: () -> Unit,
     onFavorite: () -> Unit
@@ -502,7 +524,7 @@ fun ChannelRow(
             )
         }
         Text(
-            channel.name,
+            if (flag != null) "$flag  ${channel.name}" else channel.name,
             color = Color.White,
             fontSize = 13.sp,
             maxLines = 2,

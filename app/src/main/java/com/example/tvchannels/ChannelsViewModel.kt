@@ -318,7 +318,9 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** عند البحث أو اختيار نوع: افحص القنوات المطابقة (حتى 200 قناة). */
     fun checkMatching() {
-        if (query.isBlank() || customSource) return
+        if (customSource) return
+        if (typeFilter != null) { checkChannels(flatBase.take(300)); return }
+        if (query.isBlank()) return
         checkChannels(allMatching().take(200))
     }
 
@@ -342,6 +344,22 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         }
         triples.groupBy { it.first }.mapValues { (_, byCountry) ->
             byCountry.groupBy { it.second }.mapValues { (_, l) -> l.map { it.third } }
+        }
+    }
+
+    /** عرض مسطح بدون دول: قنوات النوع المختار من الأيقونات العلوية، العربية أولاً. */
+    private val flatBase: List<Channel> by derivedStateOf {
+        val type = typeFilter
+        if (type == null) emptyList()
+        else {
+            val terms = normalize(query).split(' ').filter { it.isNotBlank() }
+            channels.filter { ch ->
+                ch.categories.contains(type) &&
+                    (!onlyFavorites || ch.url in favorites) &&
+                    terms.all { ch.norm.contains(it) || countryNormOf(ch.country).contains(it) }
+            }.sortedWith(
+                compareBy({ if (it.country in ARAB_COUNTRIES) 0 else 1 }, { countryName(it.country) }, { it.name })
+            )
         }
     }
 
@@ -396,6 +414,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         val c = selectedCountry
         val g = selectedCategory
         val base = when {
+            typeFilter != null -> flatBase
             c != null && g != null -> tree[c]?.get(g).orEmpty()
             query.isNotBlank() -> allMatching().take(300)
             else -> emptyList()
@@ -408,6 +427,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         typeFilter = label
         selectedCountry = null
         selectedCategory = null
+        if (label != null) checkChannels(flatBase.take(300))
     }
 
     /** الرجوع مستوى واحد: القنوات ثم التصنيفات ثم الدول. */
