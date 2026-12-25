@@ -32,9 +32,11 @@ import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -125,7 +127,12 @@ fun PlayerScreen(
         channel.referrer?.let { http.setDefaultRequestProperties(mapOf("Referer" to it)) }
         val source = DefaultMediaSourceFactory(http)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
-            .createMediaSource(MediaItem.fromUri(channel.url))
+            .createMediaSource(
+                MediaItem.Builder()
+                    .setUri(channel.url)
+                    .apply { if (channel.hls) setMimeType(MimeTypes.APPLICATION_M3U8) }
+                    .build()
+            )
         player.setMediaSource(source)
         player.prepare()
         player.play()
@@ -199,6 +206,14 @@ fun PlayerScreen(
                 .padding(16.dp)
                 .background(Color(0x99000000))
                 .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+
+        if (channel.radio) Text(
+            "📻\n" + channel.name,
+            color = Color.White,
+            style = MaterialTheme.typography.headlineMedium,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.align(Alignment.Center).padding(24.dp)
         )
 
         if (buffering && errorText == null) {

@@ -34,8 +34,20 @@ val PRESET_SOURCES = listOf(
 /** مصادر مدمجة: عدة قوائم عامة معاً (يُفصل بينها بسطر جديد). */
 val EXTRA_SOURCE = Source(
     "مصادر إضافية",
-    "$BASE/index.m3u\nhttps://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
+    "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
 )
+
+/** الإذاعات من دليل radio-browser.info المفتوح: رابط لكل دولة. */
+private val RADIO_COUNTRIES = listOf("AU", "SA", "EG", "LB", "JO", "IQ", "SY", "PS", "AE", "KW", "QA", "MA", "TR")
+
+val RADIO_SOURCE = Source(
+    "الراديو",
+    RADIO_COUNTRIES.joinToString("\n") {
+        "https://de1.api.radio-browser.info/json/stations/search?countrycode=$it&hidebroken=true&order=clickcount&reverse=true&limit=150"
+    }
+)
+
+private val RADIO_MIRRORS = listOf("de1", "nl1", "at1")
 
 private const val DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -96,7 +108,12 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     var loading by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
 
-    var sourceUrl by mutableStateOf(prefs.getString("source", PRESET_SOURCES.first().url)!!); private set
+    var sourceUrl by mutableStateOf(
+        prefs.getString("source", PRESET_SOURCES.first().url)!!.let {
+            // القيمة المحفوظة من الإصدار القديم لـ"مصادر إضافية"
+            if (it.startsWith("$BASE/index.m3u\n")) EXTRA_SOURCE.url else it
+        }
+    ); private set
     var query by mutableStateOf("")
     var favorites by mutableStateOf(prefs.getStringSet("favs", emptySet())!!.toSet()); private set
     var onlyFavorites by mutableStateOf(false)
@@ -106,7 +123,10 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     /** رابط قائمة المستخدم الخاصة (M3U أو Xtream) إن وُجدت. */
     var myListUrl by mutableStateOf(prefs.getString("mylist", "")!!); private set
     val customSource: Boolean get() = myListUrl.isNotBlank() && sourceUrl == myListUrl
-    private val workingFilter: Boolean get() = onlyWorking && !customSource
+    /** مصادر تُعرض كاملة دون فحص ولا إخفاء. */
+    private val noCheck: Boolean
+        get() = customSource || sourceUrl == EXTRA_SOURCE.url || sourceUrl == RADIO_SOURCE.url
+    private val workingFilter: Boolean get() = onlyWorking && !noCheck
 
     /** نوع المحتوى المختار من الأيقونات السريعة (مثل "📰 أخبار")، أو null للكل. */
     var typeFilter by mutableStateOf<String?>(null); private set
@@ -131,8 +151,8 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     private val deepInFlight = HashSet<String>()
     private val deepGate = Semaphore(4)
     private var deepDirty = 0
-    var stableOnly by mutableStateOf(true)
-    private val stableFilter: Boolean get() = stableOnly && !customSource
+    var stableOnly by mutableStateOf(false)
+    private val stableFilter: Boolean get() = stableOnly && !noCheck
 
     init { loadDeep(); load() }
 
@@ -198,11 +218,11 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                     list0.flatMap { u ->
                         try {
                             val f = cacheFile(u)
-                            if (f.exists()) M3uParser.parse(f.readText(), !customSource) else emptyList()
+                            if (f.exists()) parseList(f.readText()) else emptyList()
                         } catch (e: Exception) { emptyList() }
                     }.distinctBy { it.url }
                 }
-                if (cached.isNotEmpty() && channels.isEmpty()) {
+                if (cached.isNotEmpty() && channels.isEmpty() && list0 == urls()) {
                     channels = cached
                     loading = false
                     autoResume()
@@ -213,19 +233,16 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 val list = withContext(Dispatchers.IO) {
                     list0.flatMap { u ->
                         try {
-                            val req = Request.Builder().url(u).build()
-                            client.newCall(req).execute().use { resp ->
-                                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                                val text = resp.body?.string().orEmpty()
-                                val parsed = M3uParser.parse(text, !customSource)
-                                if (parsed.isNotEmpty()) {
-                                    try { cacheFile(u).writeText(text) } catch (_: Exception) { }
-                                }
-                                parsed
+                            val text = download(u)
+                            val parsed = parseList(text)
+                            if (parsed.isNotEmpty()) {
+                                try { cacheFile(u).writeText(text) } catch (_: Exception) { }
                             }
+                            parsed
                         } catch (e: Exception) { emptyList() }
                     }.distinctBy { it.url }
                 }
+                if (list0 != urls()) return@launch
                 if (list.isNotEmpty()) { channels = list; autoResume() }
                 else if (channels.isEmpty()) error = "لم يتم العثور على قنوات في هذه القائمة"
             } catch (e: Exception) {
@@ -238,10 +255,44 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun download(u: String): String {
+        val tries = if ("radio-browser" in u) RADIO_MIRRORS.map { u.replace("//de1.", "//$it.") } else listOf(u)
+        var last: Exception? = null
+        for (t in tries) {
+            try {
+                val req = Request.Builder().url(t).header("User-Agent", "Qanawati/1.0").build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                    return resp.body?.string().orEmpty()
+                }
+            } catch (e: Exception) { last = e }
+        }
+        throw last ?: IllegalStateException("download failed")
+    }
+
+    private fun parseList(text: String): List<Channel> =
+        if (text.trimStart().startsWith("[")) parseRadio(text)
+        else M3uParser.parse(text, !customSource)
+
+    private fun parseRadio(text: String): List<Channel> {
+        val arr = org.json.JSONArray(text)
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            val url = o.optString("url_resolved")
+            val name = o.optString("name").trim()
+            if (name.isEmpty() || !url.startsWith("http")) null
+            else Channel(
+                name, url, o.optString("favicon").ifBlank { null }, "radio",
+                country = o.optString("countrycode").uppercase(),
+                radio = true, hls = o.optInt("hls") == 1
+            )
+        }.distinctBy { it.url }
+    }
+
     // ---------- فحص القنوات (عند الحاجة فقط) ----------
 
     private fun checkChannels(list: List<Channel>) {
-        if (customSource) return
+        if (noCheck) return
         val todo = list.filter { it.url !in status && it.url !in inFlight }
         if (todo.isEmpty()) return
         val myEpoch = epoch
@@ -319,7 +370,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() { saveDeep(); super.onCleared() }
 
     private fun deepTest(ch: Channel, url: String) {
-        if (customSource || ch.key in deep || !deepInFlight.add(ch.key)) return
+        if (noCheck || ch.key in deep || !deepInFlight.add(ch.key)) return
         val myEpoch = epoch
         viewModelScope.launch {
             deepGate.withPermit {
@@ -346,9 +397,10 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         return b.build()
     }
 
-    private fun fetchText(r: Request): String? =
+    /** يرجع النص وعنوانه النهائي بعد أي تحويل. */
+    private fun fetchText(r: Request): Pair<String, String>? =
         checkClient.newCall(r).execute().use { resp ->
-            if (resp.isSuccessful) resp.peekBody(262144).string() else null
+            if (resp.isSuccessful) resp.peekBody(262144).string() to resp.request.url.toString() else null
         }
 
     /** بث مباشر مستمر: يجب أن يصل 400KB خلال 6 ثوانٍ. */
@@ -372,14 +424,14 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** HLS: حمّل آخر مقطع؛ يجب أن يُحمَّل أسرع من مدة تشغيله. */
     private fun probeHls(ch: Channel, url: String): Boolean {
-        var base = url
-        var text = fetchText(reqOf(ch, base)) ?: return false
+        var (text, base) = fetchText(reqOf(ch, url)) ?: return false
         if (text.contains("#EXT-X-STREAM-INF")) {
             val ls = text.lines()
             val idx = ls.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
             val uri = ls.drop(idx + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: return false
-            base = java.net.URI(base).resolve(uri.trim()).toString()
-            text = fetchText(reqOf(ch, base)) ?: return false
+            val next = fetchText(reqOf(ch, java.net.URI(base).resolve(uri.trim()).toString())) ?: return false
+            text = next.first
+            base = next.second
         }
         var dur = 0.0
         var seg: String? = null
@@ -445,7 +497,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** عند البحث أو اختيار نوع: افحص القنوات المطابقة (حتى 200 قناة). */
     fun checkMatching() {
-        if (customSource) return
+        if (noCheck) return
         if (typeFilter != null) { checkChannels(flatBase.take(300)); return }
         if (query.isBlank()) return
         checkChannels(allMatching().take(200))
@@ -546,11 +598,12 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             query.isNotBlank() -> allMatching().take(300)
             else -> emptyList()
         }
+        val current = playing?.key
         val filtered = if (workingFilter) {
-            base.filter { status[it.url] == true && (!stableFilter || deep[it.key] != false) }
+            base.filter { it.key == current || (status[it.url] == true && (!stableFilter || deep[it.key] != false)) }
         } else base
         // القنوات التي نجح اختبار ثباتها تظهر أولاً
-        if (customSource) filtered else filtered.sortedByDescending { if (deep[it.key] == true) 1 else 0 }
+        if (noCheck) filtered else filtered.sortedByDescending { if (deep[it.key] == true) 1 else 0 }
     }
 
     /** اختيار نوع من الأيقونات السريعة (أو null لإلغائه). */
@@ -559,6 +612,21 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         selectedCountry = null
         selectedCategory = null
         if (label != null) checkChannels(flatBase.take(300))
+    }
+
+    /** عند فتح القائمة: انتقل إلى مجموعة القناة الحالية. */
+    fun revealPlaying() {
+        val cur = playing ?: return
+        if (visibleChannels.any { it.key == cur.key }) return
+        val ch = channels.firstOrNull { it.key == cur.key } ?: return
+        query = ""
+        if (onlyFavorites && ch.url !in favorites) onlyFavorites = false
+        if (typeFilter != null && typeFilter !in ch.categories) typeFilter = null
+        if (typeFilter != null) { checkChannels(flatBase.take(300)); return }
+        val cat = ch.categories.firstOrNull() ?: return
+        selectedCountry = ch.country
+        selectedCategory = cat
+        checkChannels(tree[ch.country]?.get(cat).orEmpty())
     }
 
     /** الرجوع مستوى واحد: القنوات ثم التصنيفات ثم الدول. */

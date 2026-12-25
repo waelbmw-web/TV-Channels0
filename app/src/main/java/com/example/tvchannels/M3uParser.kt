@@ -17,6 +17,10 @@ fun normalize(s: String): String {
 
 /** تصنيفات عربية مع أيقونات. القناة الواحدة قد تنتمي لعدة تصنيفات (مفصولة بـ ;). */
 object Categories {
+    private const val AU_BOUQUET = "🇦🇺 SBS و Seven"
+
+    const val RADIO = "📻 إذاعات"
+
     private val names = mapOf(
         "news" to ("📰" to "أخبار"),
         "music" to ("🎵" to "أغاني وموسيقى"),
@@ -75,8 +79,8 @@ object Categories {
      * (الكلمات بالإنجليزية أو العربية، بحروف صغيرة).
      */
     private val bouquets: List<Pair<String, List<String>>> = listOf(
-        "📦 إم بي سي" to listOf("mbc", "ام بي سي"),
-        "📦 بي إن سبورت" to listOf("bein", "be in sport", "بي ان سبورت"),
+        "📦 إم بي سي" to listOf("mbc", "mbc1", "mbc2", "mbc3", "mbc4", "mbc5", "ام بي سي"),
+        "📦 بي إن سبورت" to listOf("bein", "beinsports", "be in sport", "بي ان سبورت"),
         "📦 الجزيرة" to listOf("jazeera", "الجزيره"),
         "📦 روتانا" to listOf("rotana", "روتانا"),
         "📦 أو إس إن" to listOf("osn"),
@@ -100,8 +104,9 @@ object Categories {
         "🧒 أطفال أساسية" to listOf(
             "spacetoon", "سبيس تون", "mbc 3", "mbc3", "cartoon network", "jeem", "baraem", "toyor", "طيور الجنه", "karameesh", "كراميش"
         ),
-        "🇹🇷 تركي" to listOf("turk", "turkish", "تركي", "تركيا", "dizi"),
-        "🗣️ مدبلج" to listOf("dubbed", "dublaj", "مدبلج", "مدبلجه", "دوبلاج")
+        "🇹🇷 تركي" to listOf("turk", "turkish", "turkey", "تركي", "تركيا", "dizi"),
+        "🗣️ مدبلج" to listOf("dubbed", "dublaj", "مدبلج", "مدبلجه", "دوبلاج"),
+        AU_BOUQUET to listOf("sbs", "seven", "7two", "7mate", "7flix", "nitv")
     ).map { (label, keys) -> label to keys.map { normalize(it) } }
 
     val bouquetLabels: List<String> = bouquets.map { it.first }
@@ -118,8 +123,15 @@ object Categories {
             .map { it.first }
     }
 
-    fun bouquetsOf(normName: String): List<String> =
-        bouquets.filter { (_, keys) -> keys.any { normName.contains(it) } }.map { it.first }
+    /** المطابقة بالكلمة الكاملة، ومع قيود الدولة حتى لا تدخل قنوات دخيلة. */
+    fun bouquetsOf(normText: String, country: String): List<String> {
+        val padded = " " + normText.replace(Regex("[^\\p{L}\\p{N}]+"), " ") + " "
+        return bouquets.filter { (label, keys) ->
+            keys.any { padded.contains(" $it ") } &&
+                !(label.endsWith("إم بي سي") && country == "KR") &&
+                !(label == AU_BOUQUET && country != "AU")
+        }.map { it.first }
+    }
 }
 
 data class Channel(
@@ -134,12 +146,17 @@ data class Channel(
     /** روابط بديلة لنفس القناة (تُجرَّب تلقائياً إذا فشل الرابط الأساسي). */
     val alts: List<String> = emptyList(),
     /** معرّف ثابت للقناة (رابطها الأساسي الأصلي) حتى لو تبدّل الرابط المشغَّل. */
-    val key: String = url
+    val key: String = url,
+    /** إذاعة راديو (صوت فقط). */
+    val radio: Boolean = false,
+    /** بث HLS لا ينتهي رابطه بـ m3u8. */
+    val hls: Boolean = false
 ) {
     val norm: String = normalize(name)
     val categories: List<String> = run {
         val text = norm + " " + normalize(group)
-        (Categories.labels(group) + Categories.inferred(text) + Categories.bouquetsOf(text)).distinct()
+        if (radio) listOf(Categories.RADIO)
+        else (Categories.labels(group) + Categories.inferred(text) + Categories.bouquetsOf(text, country)).distinct()
     }
 }
 
@@ -156,7 +173,7 @@ object M3uParser {
     }
 
     private val qualityRegex = Regex("""(\d{3,4})p""")
-    private val tagRegex = Regex("""\(.*?\)|\[.*?]""")
+    private val tagRegex = Regex("""\(.*?\)|\[.*?]|[ⒼⓈⓎ]""")
 
     private fun qualityOf(name: String): Int =
         qualityRegex.find(name)?.groupValues?.get(1)?.toIntOrNull() ?: 0

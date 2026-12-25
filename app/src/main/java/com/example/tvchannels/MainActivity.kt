@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -120,7 +121,7 @@ class MainActivity : ComponentActivity() {
                         PlayerScreen(
                             channel = current,
                             menuVisible = showMenu,
-                            onShowMenu = { menuVisible = true },
+                            onShowMenu = { vm.revealPlaying(); menuVisible = true },
                             onStep = { vm.step(it) },
                             onFail = { vm.onPlayFail(it) }
                         )
@@ -229,22 +230,6 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
             runCatching { categoryFocus.requestFocus() }
         }
     }
-    // بعد اختيار تصنيف ينتقل التركيز إلى أول قناة عاملة
-    LaunchedEffect(vm.selectedCategory) {
-        if (vm.selectedCategory != null) {
-            withTimeoutOrNull(20_000) { snapshotFlow { vm.visibleChannels.isNotEmpty() }.first { it } }
-            delay(100)
-            runCatching { channelFocus.requestFocus() }
-        }
-    }
-    // عند اختيار نوع من الأيقونات العلوية: قائمة قنوات مسطحة، والتركيز على أول قناة
-    LaunchedEffect(vm.typeFilter) {
-        if (vm.typeFilter != null) {
-            withTimeoutOrNull(20_000) { snapshotFlow { vm.visibleChannels.isNotEmpty() }.first { it } }
-            delay(100)
-            runCatching { channelFocus.requestFocus() }
-        }
-    }
     // زر الرجوع يغلق آخر عمود مفتوح
     BackHandler(enabled = vm.selectedCountry != null || vm.playing != null) {
         if (vm.selectedCountry != null) vm.backLevel() else onHide()
@@ -297,6 +282,14 @@ fun HomeScreen(vm: ChannelsViewModel, onHide: () -> Unit, onPlay: (Channel) -> U
                 TopTab("➕ مصادر إضافية", vm.sourceUrl == EXTRA_SOURCE.url) {
                     vm.setSource(
                         if (vm.sourceUrl == EXTRA_SOURCE.url) PRESET_SOURCES[0].url else EXTRA_SOURCE.url
+                    )
+                }
+            }
+            item {
+                TopTab("📻 الراديو", vm.sourceUrl == RADIO_SOURCE.url) {
+                    vm.setType(null)
+                    vm.setSource(
+                        if (vm.sourceUrl == RADIO_SOURCE.url) PRESET_SOURCES[0].url else RADIO_SOURCE.url
                     )
                 }
             }
@@ -483,6 +476,19 @@ fun ChannelColumn(
     showFlag: Boolean = false
 ) {
     val list = vm.visibleChannels
+    val currentKey = vm.playing?.key
+    val target = list.firstOrNull { it.key == currentKey } ?: list.firstOrNull()
+    val listState = rememberLazyListState()
+    // عند فتح القائمة أو تغيير المجموعة: مرّر إلى القناة الحالية وضع التركيز عليها
+    LaunchedEffect(vm.selectedCountry, vm.selectedCategory, vm.typeFilter) {
+        if (vm.selectedCategory == null && vm.typeFilter == null) return@LaunchedEffect
+        withTimeoutOrNull(20_000) { snapshotFlow { vm.visibleChannels.isNotEmpty() }.first { it } }
+            ?: return@LaunchedEffect
+        val i = vm.visibleChannels.indexOfFirst { it.key == vm.playing?.key }
+        listState.scrollToItem(maxOf(0, i))
+        delay(150)
+        runCatching { focusRequester.requestFocus() }
+    }
     Box(modifier.fillMaxHeight().background(Color(0xB30F141E), RoundedCornerShape(8.dp))) {
         if (list.isEmpty()) {
             val hint = when {
@@ -499,12 +505,13 @@ fun ChannelColumn(
             )
         } else {
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier.padding(4.dp)
             ) {
                 items(list, key = { it.url }) { ch ->
                     ChannelRow(
-                        modifier = if (ch.url == list.first().url) Modifier.focusRequester(focusRequester) else Modifier,
+                        modifier = if (ch.url == target?.url) Modifier.focusRequester(focusRequester) else Modifier,
                         channel = ch,
                         flag = if (showFlag) flagOf(ch.country) else null,
                         stable = vm.deep[ch.key] == true,
