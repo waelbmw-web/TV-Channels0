@@ -3,6 +3,10 @@ package com.example.tvchannels
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -190,6 +194,15 @@ fun PlayerScreen(
             }
         }
     }
+    // اسم القناة: يظهر عند تغيير القناة أو إخفاء القائمة، ثم يتلاشى بعد 5 ثوانٍ
+    var titleVisible by remember { mutableStateOf(true) }
+    LaunchedEffect(channel.key, menuVisible) {
+        titleVisible = true
+        if (!menuVisible) {
+            delay(5_000)
+            titleVisible = false
+        }
+    }
     // عند إخفاء القائمة يعود التركيز إلى الفيديو ليلتقط زر OK
     LaunchedEffect(menuVisible) {
         if (!menuVisible) {
@@ -250,16 +263,22 @@ fun PlayerScreen(
             }
         )
 
-        if (!menuVisible) Text(
-            text = channel.name,
-            color = Color.White,
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(16.dp)
-                .background(Color(0x99000000))
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        if (!menuVisible) AnimatedVisibility(
+            visible = titleVisible,
+            enter = fadeIn(tween(300)),
+            exit = fadeOut(tween(1_000)),
+            modifier = Modifier.align(Alignment.TopStart)
+        ) {
+            Text(
+                text = channel.name,
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier
+                    .padding(16.dp)
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
 
         if (channel.radio) Text(
             "📻\n" + channel.name,
